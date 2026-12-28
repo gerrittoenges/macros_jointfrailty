@@ -1,0 +1,368 @@
+1          /* cap input rows for the captured run */
+2          options obs=100;
+NOTE: Option OBS changed to 100.
+3
+4          /*############################################# Macro for Joint-Frailty-Simulation #############################################
+5          ################################################################################################################################*/
+6
+7          %macro SimulateJointFrailty(output,nrep,n,seed,frailtydist,theta,gamma,scalerec,shaperec,scaleterm,shapeterm,
+8          							FU,censprob,beta1,beta2,path);
+9
+10         /* 	INPUT:
+11         	output:		 	    Name of the output-dataset with the simulated values
+12         						(The dataset contains nrep stacked single datasets, each with n patients)
+13         						In addition, &output is the prefix of the summary-datasets describing the simulated data
+14         	nrep:				Number of simulated single datasets
+15         	n:					Number of subjects per dataset
+16         	seed:				Seed for reproducible simulation
+17         	frailtydist:		Frailty distribution: gamma or lognormal
+18         	theta:			    Variance of the frailty (mean is always 1)
+19         	gamma:				Exponent-parameter for the terminal event frailty
+20         	scalerec:			Scale-parameter of the Weibull-distribution for the recurrent events
+21         	shaperec:			Shape-parameter of the Weibull-distribution for the recurrent events
+22         	scaleterm:			Scale-parameter of the Weibull-distribution for the terminal event
+23         	shapeterm:			Shape-parameter of the Weibull-distribution for the terminal event
+24         	FU:					Maximum-length of the Follow-up (administrative censoring at that time)
+25         	censprob:			Cumulative probability of random censoring (uniform distribution) in the interval [0,FU)
+26         	beta1:				Effect of the covariate x (Bin[1,0.5]-distributed) on the recurrent event rate
+27         	beta2:				Effect of the covariate x (Bin[1,0.5]-distributed) on the terminal event rate
+28         	path:               path where to store the output-datasets (i.e. the dataset with simulated data and the
+29         						2 summary-datasets) in csv-format. If no output-datasets should be stored in csv-format,
+30         						please specify path = none
+31
+32         	OUTPUT:
+33         	- dataset &output containing the simulated stacked sub-datasets
+34         	- dataset &output._summary1 containing the following statistics: Min,Mean,Med,Max of recurrent, terminal and censoring
+35         	  event numbers over all simulated datasets
+36         	- dataset &output._summary2 containing the following statistics: Min,Mean,Med,Max of subject-numbers with 0,1,2,3,4,>=5
+37         	  recurrent events over all simulated datsets
+38         	If &path ^= none, the output-datasets are stored under &path in csv-format */
+39
+40         	%let Ntotal = %eval(&nrep*&n);
+41
+42         /* ------------------------------------------------------ Simulation --------------------------------------------------------------- */
+43
+44          /* Start a data-step for data-generation */
+45         	data &output;
+46
+47         	 /* Set seed */
+48         		call streaminit(&seed);
+49
+50         	 /* Start of generating patient-profiles */
+51         		do i=1 to &Ntotal;
+52
+53         		 /* Introduce subjectid and sampleid */
+54         			sampleid = ceil(i/&n);	 /* sampleid = dataset-number */
+55         			subjectid = mod(i,&n);   /* subject-number within a dataset*/
+56         			if subjectid = 0 then subjectid = &n;
+57
+58         		 /* Patient-specific Frailty */
+59         			%if &theta = 0 %then
+60         				%do;
+61         				frailty = 1;
+62         				%end;
+63         			%else
+64         				%do;
+65         				%if &frailtydist = lognormal %then
+66         					%do;
+67         					frailty = (1/sqrt(1 + &theta))*(rand("LOGNORMAL")**sqrt(log(1+&theta)));
+68         					%end;
+69         				%if &frailtydist= gamma %then
+70         					%do;
+71         					frailty=&theta*rand("GAMMA",1/&theta);
+72         					%end;
+73         				%end;
+74
+75         		 /* Subject-specific covariate: Binary treatment indicator (Bin[1,0.5]-distributed) */
+76         			x = rand("BERNOULLI",0.5);
+77
+78         		 /* Subject-specific scale-parameters of the Weibull-distributions for
+79         			recurrent and terminal events (accounting for frailty and covariates) */
+80         			subjectscalerec  = &scalerec*frailty*exp(&beta1*x);
+81         			subjectscaleterm = &scaleterm*(frailty**&gamma)*exp(&beta2*x);
+82
+83         		 /* Terminal event time */
+84         			timeterm = rand("WEIBULL", &shapeterm, (1/subjectscaleterm)**(1/&shapeterm));
+85
+86         		/* Censoring time */
+87         			%if &censprob = 0 %then
+88         				%do;
+89         				timecens = &FU;
+90         				%end;
+91         			%else
+92         				%do;
+93         				/* sample from a uniform distribution whose distribution function has value 1 at time (1/&censprob)*&FU,
+94         				   i.e. the distribution function has slope &censprob/FU and hence its value at time &FU is &censprob.
+95         				   Take minimum: This way the censoring distribution has &censprob mass on [0,&FU] and (1-&censprob) mass
+96         				   on &FU */
+97         				timecens =  min((1/&censprob)*&FU*rand("UNIFORM"),&FU);
+98         				%end;
+99
+100        		 /* Follow-up time */
+101        			timeobserved = min(timeterm,timecens);
+102
+103        		 /* Initialize Within-patient-loop */
+104        			timestart = 0;			/* initialize starting time of the first at-risk-interval as 0 */
+105        			timestop = 0;			/* initialize stopping time of the first at-risk-interval as 0 (will be overwritten later) */
+106        			eventindicator = 1;		/* initialize eventindicator of the first at-risk-interval as 1 (will be overwritten later)
+107        									   Remark: The eventindicator shows why the actual risk interval ended
+108        									   (0 for censoring, 1 for recurrent event, 2 for terminal event) */
+109
+110        		 /* Start of within-subject-loop:
+111        			Generate (probably multiple) event-rows for each subject in each dataset.
+112        			Stop producing new recurrent event times if the last drawn recurrent
+113        			event time is larger than the follow-up-time, i.e. if the eventindicator
+114        			of the last subject-row is 0 or 2 */
+115        			do until (eventindicator ne 1);
+116
+117        				timestart = timestop;	/* beginning of the new risk interval is the end of the old risk interval */
+118        				A = rand("UNIFORM");
+119        				u = -log(A);
+120        				/* Time between last and new event time */
+121        				intertime = ((u + subjectscalerec*(timestart**&shaperec))/subjectscalerec)**(1/&shaperec) - timestart;
+122        				/* New recurrent event time */
+123        				timestop = timestart + intertime;
+124
+125        				/* If new recurrent event is before end of follow-up, then a new recurrent event time is simulated
+126        				   (because eventindicator is initiated with 1)
+127        				   If new recurrent event is after end of follow-up, then  ... */
+128        				if (timestop > timeobserved) then
+129        					do;
+130        					timestop = timeobserved;		/* ... timestop is the end of follow-up */
+131        					if (timeterm <= timecens) then
+132        						eventindicator = 2;			/* ... eventindicator=2 if follow-up ends due to a terminal event */
+133        					else
+134        						eventindicator = 0;			/* ... eventindicator=0 if follow-up ends due to censoring */
+135        					end;
+136
+137        				output;		/* Output dataset-row now */
+138
+139        			end; 	/* End of [do until (eventindicator ne 1)]-within-subject-loop */
+140
+141        		end;    /* Stop generating subject-profiles, i.e. the [do i=1 to &Ntotal]-loop */
+142
+143        	 /* Finally only sampleid, subjectid, frailty, x, timestart, timestop and eventindicator in dataset */
+144        		keep sampleid subjectid  frailty x timestart timestop eventindicator;
+145
+146        	run; /* End of the data-step for data-generation */
+147
+148
+149        	/* ------------------------------------------------------ Make summary tables --------------------------------------------------------------- */
+150
+151         /* Summary-Table 1: Distribution of recurrent, terminal, censoring event numbers within the nrep datasets */
+152        	data &output._sort;
+153        		set &output;
+154        	run;
+155
+156        	proc sort data=&output._sort;
+157        		by sampleid x;
+158        	run;
+159
+160        	proc freq data=&output._sort noprint;
+161        		by sampleid x;
+162        		tables eventindicator / out=&output._summary1;
+163        	run;
+164
+165        	proc means data=&output._summary1 noprint;
+166        		var count;
+167        		class eventindicator x;
+168        		output out=&output._summary1(drop=_type_ _freq_) min=min mean=mean median=median max=max;
+169        	run;
+170
+171        	data &output._summary1;
+172        		set &output._summary1;
+173        		label min = "min" mean = "mean" median = "median" max = "max";
+174        		if (~missing(eventindicator)) and (~missing(x));
+175        	run;
+176
+177
+178         /* Summary-Table 2: Distribution of patient numbers with 1,2,3,4,>=5 recurrent events within the nrep datasets */
+179        	proc freq data=&output._sort noprint;
+180        		by sampleid x;
+181        		tables subjectid / out=&output._summary2;
+182        	run;
+183
+184        	data &output._summary2;
+185        		set &output._summary2(rename=(count=count1));
+186        		count1=count1-1; /* because last line is always censoring or terminal event time */
+187        		if count1 >=5 then Recevents = '>=5';
+188        		else Recevents=count1;
+189        		drop percent;
+190        	run;
+191
+192        	proc freq data=&output._summary2 noprint;
+193        		by sampleid x;
+194        		tables Recevents / out=&output._summary2;
+195        	run;
+196
+197        	proc means data=&output._summary2 noprint;
+198        		var count;
+199        		class Recevents x;
+200        		output out=&output._summary2(drop=_type_ _freq_) min=min mean=mean median=median max=max;
+201        	run;
+202
+203        	data &output._summary2;
+204        		set &output._summary2;
+205        		label min = "min" mean = "mean" median = "median" max = "max";
+206        		if (~missing(Recevents)) and (~missing(x));
+207        	run;
+208
+209        	proc datasets;
+210        	   delete &output._sort;
+211        	quit;
+212
+213        /* ------------------------------------------------------ Export --------------------------------------------------------------- */
+214
+215        	%if &path ^= none %then
+216        		%do;
+217        		proc export data=&output
+218           			outfile="&path.\&output..csv"
+219           			dbms=dlm
+220           			replace;
+221        			delimiter=';';
+222        		run;
+223        		proc export data=&output._summary1
+224           			outfile="&path.\&output._summary1.csv"
+225           			dbms=dlm
+226           			replace;
+227        			delimiter=';';
+228        		run;
+229        		proc export data=&output._summary2
+230           			outfile="&path.\&output._summary2.csv"
+231           			dbms=dlm
+232           			replace;
+233        			delimiter=';';
+234        		run;
+235        		%end;
+236
+237        %mend SimulateJointFrailty;
+238
+239
+240        %SimulateJointFrailty(simdata,3,10,2020,gamma,0.5,1,0.1,1.2,0.05,1.1,10,0.3,0.5,0.3,none);
+
+NOTE: The data set WORK.SIMDATA has 42 observations and 7 variables.
+NOTE: DATA statement used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+
+NOTE: There were 42 observations read from the data set WORK.SIMDATA.
+NOTE: The data set WORK.SIMDATA_SORT has 42 observations and 7 variables.
+NOTE: DATA statement used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+NOTE: There were 42 observations read from the data set WORK.SIMDATA_SORT.
+NOTE: The data set WORK.SIMDATA_SORT has 42 observations and 7 variables.
+NOTE: PROCEDURE SORT used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+NOTE: There were 42 observations read from the data set WORK.SIMDATA_SORT.
+NOTE: The data set WORK.SIMDATA_SUMMARY1 has 17 observations and 5 variables.
+NOTE: PROCEDURE FREQ used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+NOTE: There were 17 observations read from the data set WORK.SIMDATA_SUMMARY1.
+NOTE: The data set WORK.SIMDATA_SUMMARY1 has 12 observations and 6 variables.
+NOTE: PROCEDURE MEANS used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+
+NOTE: There were 12 observations read from the data set WORK.SIMDATA_SUMMARY1.
+NOTE: The data set WORK.SIMDATA_SUMMARY1 has 6 observations and 6 variables.
+NOTE: DATA statement used (Total process time):
+      real time           0.01 seconds
+      cpu time            0.01 seconds
+      
+
+NOTE: There were 42 observations read from the data set WORK.SIMDATA_SORT.
+NOTE: The data set WORK.SIMDATA_SUMMARY2 has 30 observations and 5 variables.
+NOTE: PROCEDURE FREQ used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+NOTE: Numeric values have been converted to character values at the places given by: (Line):(Column).
+
+NOTE: There were 30 observations read from the data set WORK.SIMDATA_SUMMARY2.
+NOTE: The data set WORK.SIMDATA_SUMMARY2 has 30 observations and 5 variables.
+NOTE: DATA statement used (Total process time):
+      real time           0.01 seconds
+      cpu time            0.01 seconds
+      
+
+NOTE: There were 30 observations read from the data set WORK.SIMDATA_SUMMARY2.
+NOTE: The data set WORK.SIMDATA_SUMMARY2 has 11 observations and 5 variables.
+NOTE: PROCEDURE FREQ used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+NOTE: There were 11 observations read from the data set WORK.SIMDATA_SUMMARY2.
+NOTE: The data set WORK.SIMDATA_SUMMARY2 has 11 observations and 6 variables.
+NOTE: PROCEDURE MEANS used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+
+NOTE: There were 11 observations read from the data set WORK.SIMDATA_SUMMARY2.
+NOTE: The data set WORK.SIMDATA_SUMMARY2 has 5 observations and 6 variables.
+NOTE: DATA statement used (Total process time):
+      real time           0.01 seconds
+      cpu time            0.01 seconds
+      
+
+NOTE: 
+                       Directory
+
+       Libref             WORK
+       Engine             PARQUET
+       Physical Name      /tmp/work/r_4b7381c1a4ea4d83ae41c2d77c9ce7f3/work/cee5eac1-5067-4216-a47a-bf2279966479
+       Filename           /tmp/work/r_4b7381c1a4ea4d83ae41c2d77c9ce7f3/work/cee5eac1-5067-4216-a47a-bf2279966479
+
+       #    Name                             Member Type  File Size  Last Modified
+       --------------------------------------------------------------------------------
+       1    SIMDATA                          DATA               6KB  12/28/2026 05:00:53
+       2    SIMDATA_SORT                     DATA               6KB  12/28/2026 05:00:53
+       3    SIMDATA_SUMMARY1                 DATA               5KB  12/28/2026 05:00:53
+       4    SIMDATA_SUMMARY2                 DATA               5KB  12/28/2026 05:00:53
+
+NOTE: Deleting WORK.SIMDATA_SORT (memtype=DATA).
+NOTE: PROCEDURE DATASETS used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+241
+242        proc print data=simdata_summary1; run;
+
+NOTE: There were 6 observations read from the data set WORK.SIMDATA_SUMMARY1.
+NOTE: PROCEDURE PRINT used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+243        proc print data=simdata_summary2; run;
+
+NOTE: There were 5 observations read from the data set WORK.SIMDATA_SUMMARY2.
+NOTE: PROCEDURE PRINT used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+244        proc means data=simdata n mean; var timestop; class eventindicator; run;
+NOTE: There were 42 observations read from the data set WORK.SIMDATA.
+NOTE: PROCEDURE MEANS used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+

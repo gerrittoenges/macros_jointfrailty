@@ -1,0 +1,7 @@
+{
+  "bundle": "t001_macro_simulatejointfrailty",
+  "source_file": "Macro Simulation.sas",
+  "source_blob_sha": "ae32fdfe5be80c2398e3b16bc0948ffdaf63123f",
+  "source_commit": "3024a030595e19f3bb586f7308ce392d466953b5",
+  "notes": "SimulateJointFrailty called with 3 samples x 10 subjects (gamma frailty, seed 2020), path=none; summary tables printed."
+}

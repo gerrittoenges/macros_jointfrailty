@@ -1,0 +1,19 @@
+{
+  "_captured_at": "2026-12-28T05:01:18.912545Z",
+  "_captured_run_id": "r_4b7381c1a4ea4d83ae41c2d77c9ce7f3",
+  "status": "ok",
+  "exit_code": 0,
+  "log_contains": [
+    "NOTE: The data set WORK.SIMDATA has 42 observations and 7 variables.",
+    "NOTE: The data set WORK.SIMDATA_SORT has 42 observations and 7 variables.",
+    "NOTE: The data set WORK.SIMDATA_SORT has 42 observations and 7 variables."
+  ],
+  "log_does_not_contain": [
+    "ERROR:",
+    "[JENNER-ERROR"
+  ],
+  "diagnostics": {
+    "parse_warnings": [],
+    "runtime_warnings": []
+  }
+}

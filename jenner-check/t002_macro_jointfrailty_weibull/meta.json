@@ -1,0 +1,7 @@
+{
+  "bundle": "t002_macro_jointfrailty_weibull",
+  "source_file": "Macro Joint Frailty.sas",
+  "source_blob_sha": "1fb55da08f16ebc10e6e184ea296bfec8f8e7da0",
+  "source_commit": "3024a030595e19f3bb586f7308ce392d466953b5",
+  "notes": "Macro Simulation generates 60 subjects, JointFrailty fits Weibull lognormal-frailty model with NLMIXED; startval dataset built inline; path=none."
+}
