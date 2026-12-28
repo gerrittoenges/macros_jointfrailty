@@ -1,0 +1,986 @@
+1          /* cap input rows for the captured run */
+2          options obs=100;
+NOTE: Option OBS changed to 100.
+3
+4          /*############################################# Macro for Joint-Frailty-Simulation #############################################
+5          ################################################################################################################################*/
+6
+7          %macro SimulateJointFrailty(output,nrep,n,seed,frailtydist,theta,gamma,scalerec,shaperec,scaleterm,shapeterm,
+8          							FU,censprob,beta1,beta2,path);
+9
+10         /* 	INPUT:
+11         	output:		 	    Name of the output-dataset with the simulated values
+12         						(The dataset contains nrep stacked single datasets, each with n patients)
+13         						In addition, &output is the prefix of the summary-datasets describing the simulated data
+14         	nrep:				Number of simulated single datasets
+15         	n:					Number of subjects per dataset
+16         	seed:				Seed for reproducible simulation
+17         	frailtydist:		Frailty distribution: gamma or lognormal
+18         	theta:			    Variance of the frailty (mean is always 1)
+19         	gamma:				Exponent-parameter for the terminal event frailty
+20         	scalerec:			Scale-parameter of the Weibull-distribution for the recurrent events
+21         	shaperec:			Shape-parameter of the Weibull-distribution for the recurrent events
+22         	scaleterm:			Scale-parameter of the Weibull-distribution for the terminal event
+23         	shapeterm:			Shape-parameter of the Weibull-distribution for the terminal event
+24         	FU:					Maximum-length of the Follow-up (administrative censoring at that time)
+25         	censprob:			Cumulative probability of random censoring (uniform distribution) in the interval [0,FU)
+26         	beta1:				Effect of the covariate x (Bin[1,0.5]-distributed) on the recurrent event rate
+27         	beta2:				Effect of the covariate x (Bin[1,0.5]-distributed) on the terminal event rate
+28         	path:               path where to store the output-datasets (i.e. the dataset with simulated data and the
+29         						2 summary-datasets) in csv-format. If no output-datasets should be stored in csv-format,
+30         						please specify path = none
+31
+32         	OUTPUT:
+33         	- dataset &output containing the simulated stacked sub-datasets
+34         	- dataset &output._summary1 containing the following statistics: Min,Mean,Med,Max of recurrent, terminal and censoring
+35         	  event numbers over all simulated datasets
+36         	- dataset &output._summary2 containing the following statistics: Min,Mean,Med,Max of subject-numbers with 0,1,2,3,4,>=5
+37         	  recurrent events over all simulated datsets
+38         	If &path ^= none, the output-datasets are stored under &path in csv-format */
+39
+40         	%let Ntotal = %eval(&nrep*&n);
+41
+42         /* ------------------------------------------------------ Simulation --------------------------------------------------------------- */
+43
+44          /* Start a data-step for data-generation */
+45         	data &output;
+46
+47         	 /* Set seed */
+48         		call streaminit(&seed);
+49
+50         	 /* Start of generating patient-profiles */
+51         		do i=1 to &Ntotal;
+52
+53         		 /* Introduce subjectid and sampleid */
+54         			sampleid = ceil(i/&n);	 /* sampleid = dataset-number */
+55         			subjectid = mod(i,&n);   /* subject-number within a dataset*/
+56         			if subjectid = 0 then subjectid = &n;
+57
+58         		 /* Patient-specific Frailty */
+59         			%if &theta = 0 %then
+60         				%do;
+61         				frailty = 1;
+62         				%end;
+63         			%else
+64         				%do;
+65         				%if &frailtydist = lognormal %then
+66         					%do;
+67         					frailty = (1/sqrt(1 + &theta))*(rand("LOGNORMAL")**sqrt(log(1+&theta)));
+68         					%end;
+69         				%if &frailtydist= gamma %then
+70         					%do;
+71         					frailty=&theta*rand("GAMMA",1/&theta);
+72         					%end;
+73         				%end;
+74
+75         		 /* Subject-specific covariate: Binary treatment indicator (Bin[1,0.5]-distributed) */
+76         			x = rand("BERNOULLI",0.5);
+77
+78         		 /* Subject-specific scale-parameters of the Weibull-distributions for
+79         			recurrent and terminal events (accounting for frailty and covariates) */
+80         			subjectscalerec  = &scalerec*frailty*exp(&beta1*x);
+81         			subjectscaleterm = &scaleterm*(frailty**&gamma)*exp(&beta2*x);
+82
+83         		 /* Terminal event time */
+84         			timeterm = rand("WEIBULL", &shapeterm, (1/subjectscaleterm)**(1/&shapeterm));
+85
+86         		/* Censoring time */
+87         			%if &censprob = 0 %then
+88         				%do;
+89         				timecens = &FU;
+90         				%end;
+91         			%else
+92         				%do;
+93         				/* sample from a uniform distribution whose distribution function has value 1 at time (1/&censprob)*&FU,
+94         				   i.e. the distribution function has slope &censprob/FU and hence its value at time &FU is &censprob.
+95         				   Take minimum: This way the censoring distribution has &censprob mass on [0,&FU] and (1-&censprob) mass
+96         				   on &FU */
+97         				timecens =  min((1/&censprob)*&FU*rand("UNIFORM"),&FU);
+98         				%end;
+99
+100        		 /* Follow-up time */
+101        			timeobserved = min(timeterm,timecens);
+102
+103        		 /* Initialize Within-patient-loop */
+104        			timestart = 0;			/* initialize starting time of the first at-risk-interval as 0 */
+105        			timestop = 0;			/* initialize stopping time of the first at-risk-interval as 0 (will be overwritten later) */
+106        			eventindicator = 1;		/* initialize eventindicator of the first at-risk-interval as 1 (will be overwritten later)
+107        									   Remark: The eventindicator shows why the actual risk interval ended
+108        									   (0 for censoring, 1 for recurrent event, 2 for terminal event) */
+109
+110        		 /* Start of within-subject-loop:
+111        			Generate (probably multiple) event-rows for each subject in each dataset.
+112        			Stop producing new recurrent event times if the last drawn recurrent
+113        			event time is larger than the follow-up-time, i.e. if the eventindicator
+114        			of the last subject-row is 0 or 2 */
+115        			do until (eventindicator ne 1);
+116
+117        				timestart = timestop;	/* beginning of the new risk interval is the end of the old risk interval */
+118        				A = rand("UNIFORM");
+119        				u = -log(A);
+120        				/* Time between last and new event time */
+121        				intertime = ((u + subjectscalerec*(timestart**&shaperec))/subjectscalerec)**(1/&shaperec) - timestart;
+122        				/* New recurrent event time */
+123        				timestop = timestart + intertime;
+124
+125        				/* If new recurrent event is before end of follow-up, then a new recurrent event time is simulated
+126        				   (because eventindicator is initiated with 1)
+127        				   If new recurrent event is after end of follow-up, then  ... */
+128        				if (timestop > timeobserved) then
+129        					do;
+130        					timestop = timeobserved;		/* ... timestop is the end of follow-up */
+131        					if (timeterm <= timecens) then
+132        						eventindicator = 2;			/* ... eventindicator=2 if follow-up ends due to a terminal event */
+133        					else
+134        						eventindicator = 0;			/* ... eventindicator=0 if follow-up ends due to censoring */
+135        					end;
+136
+137        				output;		/* Output dataset-row now */
+138
+139        			end; 	/* End of [do until (eventindicator ne 1)]-within-subject-loop */
+140
+141        		end;    /* Stop generating subject-profiles, i.e. the [do i=1 to &Ntotal]-loop */
+142
+143        	 /* Finally only sampleid, subjectid, frailty, x, timestart, timestop and eventindicator in dataset */
+144        		keep sampleid subjectid  frailty x timestart timestop eventindicator;
+145
+146        	run; /* End of the data-step for data-generation */
+147
+148
+149        	/* ------------------------------------------------------ Make summary tables --------------------------------------------------------------- */
+150
+151         /* Summary-Table 1: Distribution of recurrent, terminal, censoring event numbers within the nrep datasets */
+152        	data &output._sort;
+153        		set &output;
+154        	run;
+155
+156        	proc sort data=&output._sort;
+157        		by sampleid x;
+158        	run;
+159
+160        	proc freq data=&output._sort noprint;
+161        		by sampleid x;
+162        		tables eventindicator / out=&output._summary1;
+163        	run;
+164
+165        	proc means data=&output._summary1 noprint;
+166        		var count;
+167        		class eventindicator x;
+168        		output out=&output._summary1(drop=_type_ _freq_) min=min mean=mean median=median max=max;
+169        	run;
+170
+171        	data &output._summary1;
+172        		set &output._summary1;
+173        		label min = "min" mean = "mean" median = "median" max = "max";
+174        		if (~missing(eventindicator)) and (~missing(x));
+175        	run;
+176
+177
+178         /* Summary-Table 2: Distribution of patient numbers with 1,2,3,4,>=5 recurrent events within the nrep datasets */
+179        	proc freq data=&output._sort noprint;
+180        		by sampleid x;
+181        		tables subjectid / out=&output._summary2;
+182        	run;
+183
+184        	data &output._summary2;
+185        		set &output._summary2(rename=(count=count1));
+186        		count1=count1-1; /* because last line is always censoring or terminal event time */
+187        		if count1 >=5 then Recevents = '>=5';
+188        		else Recevents=count1;
+189        		drop percent;
+190        	run;
+191
+192        	proc freq data=&output._summary2 noprint;
+193        		by sampleid x;
+194        		tables Recevents / out=&output._summary2;
+195        	run;
+196
+197        	proc means data=&output._summary2 noprint;
+198        		var count;
+199        		class Recevents x;
+200        		output out=&output._summary2(drop=_type_ _freq_) min=min mean=mean median=median max=max;
+201        	run;
+202
+203        	data &output._summary2;
+204        		set &output._summary2;
+205        		label min = "min" mean = "mean" median = "median" max = "max";
+206        		if (~missing(Recevents)) and (~missing(x));
+207        	run;
+208
+209        	proc datasets;
+210        	   delete &output._sort;
+211        	quit;
+212
+213        /* ------------------------------------------------------ Export --------------------------------------------------------------- */
+214
+215        	%if &path ^= none %then
+216        		%do;
+217        		proc export data=&output
+218           			outfile="&path.\&output..csv"
+219           			dbms=dlm
+220           			replace;
+221        			delimiter=';';
+222        		run;
+223        		proc export data=&output._summary1
+224           			outfile="&path.\&output._summary1.csv"
+225           			dbms=dlm
+226           			replace;
+227        			delimiter=';';
+228        		run;
+229        		proc export data=&output._summary2
+230           			outfile="&path.\&output._summary2.csv"
+231           			dbms=dlm
+232           			replace;
+233        			delimiter=';';
+234        		run;
+235        		%end;
+236
+237        %mend SimulateJointFrailty;
+238
+239        /*############################################# Macro for Joint-Frailty-Analysis ###############################################
+240        ################################################################################################################################*/
+241
+242        %macro JointFrailty(input,output,sampleidvar,subjectidvar,timevar,eventindicatorvar,linpredrec,linpredterm,frailtydist,
+243        					methodgamma,hazards,startval,optimstartval,quad,quadpoints,path);
+244
+245        /*	INPUT:
+246        	input: 				name of the input-dataset containing the simulated event-times
+247        	output: 			prefix for all output dataset-names
+248        	sampleidvar: 		In case of the stacked datasets of a simulation: Name of the variable in the input-dataset
+249        						that contains the sample-ID. If only one single dataset is analysed and no sample-ID-variable
+250        						exists: please specify sampleidvar = none
+251        	subjectidvar: 		Name of the variable in the input-dataset that contains the subject-ID
+252        	timevar: 			Name of the variable in the input-dataset that contains the event-times
+253        	eventindicatorvar: 	Name of the variable in the input-dataset that indicates the type of event
+254        						(0=censoring, 1=recurrent, 2=terminal)
+255        	linpredrec: 		Linear predictor for the recurrent events; e.g. in case of the two covariates
+256        						x1 and x2 you have to specify linpredrec = beta11*x1 + beta12*x2. Categorical
+257        						covariates must be split up into dummy-variables in advance
+258        	linpredterm: 		Linear predictor for the terminal event; e.g. in case of the two covariates x1 and x2
+259        						you have to	specify linpredterm = beta21*x1 + beta22*x2. Categorical covariates must be
+260        						split up into dummy-variables in advance
+261        	frailtydist: 		Frailty distribution (gamma or lognormal)
+262        	methodgamma: 		If frailtydist = lognormal then set methodgamma = none. Otherwise, if frailtydist = gamma,
+263        						you have to choose the method for dealing with the non-random effect (i.e. lr or pit)
+264        	hazards: 			Either constant, weibull or piecewise (10 pieces)
+265        	startval: 			name of the (input-)dataset that contains the starting values for the likelihood-maximization.
+266        	optimstartval: 		Should starting values be optimized by first fitting a simplified model in NLMIXED without
+267        						frailty term (true or false)?
+268        	quad: 				Which numerical quadrature-technique should be used?
+269        						(ad=adaptive gaussian quadrature, noad=non-adaptive gaussian quadrature)
+270        	quadpoints: 		Either "auto" for letting NLMIXED determine the number of quadrature points itself or
+271        			    		a number which specifies how many quadrature points should be used
+272        	path: 				path where to store the output-datasets in csv-format. If no output-datasets should be stored
+273        						in csv-format, please specify path = none
+274
+275        	OUTPUT:
+276        	- dataset &output._est containing the parameter estimates of all sub-datasets
+277        	- dataset &output._conv containing the convergence-status (0 = convergence or 1 = failed convergence) of all
+278        	  sub-datasets
+279        	- dataset &output._time containing the processing time for the nlmixed-procedure
+280        	If &path ^= none, the output-datasets are stored under &path in csv-format */
+281
+282
+283
+284        /* ---------------------------  Dataset-Preparation in case of analysis with piecewise constant hazards ----------------------- */
+285
+286        	%if &hazards = piecewise %then
+287        		%do;
+288
+289        		/* Create a sample-ID-variable (even in case of &sampleidvar = none) */
+290        		%if &sampleidvar = none %then
+291        			%do;
+292        			data &input._for_JointFrailty;
+293        				sampleID_temp_ = 1;
+294        				set &input;
+295        			run;
+296        			%end;
+297        		%else
+298        			%do;
+299        			data &input._for_JointFrailty;
+300        				set &input;
+301        				sampleID_temp_ = &sampleidvar;
+302        			run;
+303        			%end;
+304
+305        		/* Determine the largest Follow-up time */
+306        		proc univariate data=&input._for_JointFrailty noprint;
+307        			by sampleID_temp_;
+308        			var &timevar;
+309        			output out=maxval max=max;
+310        		run;
+311
+312        		/* Obtain quantiles for recurrent events */
+313        		proc univariate data=&input._for_JointFrailty(where=(&eventindicatorvar=1)) noprint;
+314        			by sampleID_temp_;
+315        			var &timevar;
+316        			output out=quant_r pctlpts= 10 20 30 40 50 60 70 80 90 pctlpre=qr;
+317        		run;
+318        		data quant_r;
+319        			retain sampleID_temp_ qr0 qr10 qr20 qr30 qr40 qr50 qr60 qr70 qr80 qr90 max;
+320        			merge quant_r maxval;
+321        			by sampleID_temp_;
+322        			rename  qr10=qr1 qr20=qr2 qr30=qr3 qr40=qr4 qr50=qr5 qr60=qr6 qr70=qr7 qr80=qr8 qr90=qr9 max=qr10;
+323        			qr0=0;
+324        			label qr10=' ' qr20=' ' qr30=' ' qr40=' ' qr50=' ' qr60=' ' qr70=' ' qr80=' ' qr90=' ' max=' ';
+325        		run;	/* qr0 is 0, qr10 is the largest follow-up time, qr1-qr9 are the 10%,...,90%-quantiles of recurrent events */
+326
+327        		/* Obtain quantiles for death */
+328        		proc univariate data=&input._for_JointFrailty(where=(&eventindicatorvar=2)) noprint;
+329        			by sampleID_temp_;
+330        			var &timevar;
+331        			output out=quant_d pctlpts= 10 20 30 40 50 60 70 80 90 pctlpre=qd;
+332        		run;
+333        		data quant_d;
+334        			retain sampleID_temp_ qd0 qd10 qd20 qd30 qd40 qd50 qd60 qd70 qd80 qd90 max;
+335        			merge quant_d maxval;
+336        			by sampleID_temp_;
+337        			rename  qd10=qd1 qd20=qd2 qd30=qd3 qd40=qd4 qd50=qd5 qd60=qd6 qd70=qd7 qd80=qd8 qd90=qd9 max=qd10;
+338        			qd0=0;
+339        			label qd10=' ' qd20=' ' qd30=' ' qd40=' ' qd50=' ' qd60=' ' qd70=' ' qd80=' ' qd90=' ' max=' ';
+340        		run;	/* qd0 is 0, qd10 is the largest follow-up time, qd1-qd9 are the 10%,...,90%-quantiles of death events */
+341
+342        		/* Calculate the duration in each interval and the indicator of event in each interval */
+343        		data &input._for_JointFrailty;
+344        			merge &input._for_JointFrailty quant_r quant_d;
+345        			by sampleID_temp_;
+346        		run;
+347
+348        		data &input._for_JointFrailty;
+349        			set &input._for_JointFrailty;
+350        			drop sampleID_temp_;
+351        			array quant_r {*} qr0-qr10;
+352        			array quant_d {*} qd0-qd10;
+353        			array dur_r {*} dur_r1-dur_r10;
+354        			array dur_d {*} dur_d1-dur_d10;
+355        			array event_r {*} event_r1-event_r10;
+356        			array event_d {*} event_d1-event_d10;
+357
+358        			do i=1 to 10; 		/* Initialization with 0's */
+359        				dur_r{i}=0;
+360        				dur_d{i}=0;
+361        				event_r{i}=0;
+362        				event_d{i}=0;
+363        			end;
+364
+365        			if &eventindicatorvar=1 then
+366        				do; /* For line with recurrent event: likelihood-contribution is just the recurrent hazard */
+367        			   		do i=2 to 11;
+368        			  			if &timevar <= (1/1000000)*ceil(1000000*quant_r{i}) then
+369        			            	do;
+370        			                	event_r{i-1}=1; /* only one event_r-Variable is 1; dur_r-, event_d-, dur_d-Variables are all 0 */
+371        			                	i=11;
+372        							end;
+373        			       	end;
+374        				end;
+375        			else
+376        				do; /* For line with terminal event or censoring
+377        					   likelihood-contribution censoring: cumulative recurrent hazard, cumulative terminal hazard
+378        					   likelihood-contribution terminal event: cumulative recurrent hazard, cumulative terminal hazard, terminal hazard */
+379        			  		do i=2 to 11;
+380        						if &timevar <= (1/1000000)*ceil(1000000*quant_d{i}) then
+381        							do;
+382        			                	event_d{i-1}=(&eventindicatorvar=2); /* censoring: all event_d-Variables are 0; terminal event: only one event_d-Variable is 1 */
+383        			                	dur_d{i-1}=&timevar-quant_d{i-1};    /* censoring and terminal event: Only the dur_d-Variable of the interval that contains the (censoring/terminal) event time gets a duration-entry */
+384        			                	i=11;
+385        			            	end;
+386        			            else dur_d{i-1}=quant_d{i}-quant_d{i-1}; /* censoring and terminal event: All dur_d-Variables of intervals preceding the interval that contains the (censoring/terminal) event time get a duration-entry */
+387        					end;
+388        					do i=2 to 11;
+389        						if &timevar <= (1/1000000)*ceil(1000000*quant_r{i}) then
+390        							do;
+391        			                	dur_r{i-1}=&timevar-quant_r{i-1}; /* censoring and terminal event: Only the dur_r-Variable of the interval that contains the (censoring/terminal) event time gets a duration-entry */
+392        			                	i=11;
+393        			            	end;
+394        						else dur_r{i-1}=quant_r{i}-quant_r{i-1}; /* censoring and terminal event: All dur_r-Variables of intervals preceding the interval that contains the (censoring/terminal) event time get a duration-entry */
+395        					end;
+396        				end;
+397        		run;
+398
+399        		proc datasets;
+400        	   		delete quant_r quant_d maxval;
+401        		quit;
+402
+403        		%end;
+404
+405        	/* In case of constant or weibull baseline-hazards we can directly use the input-dataset */
+406        	%else
+407        		%do;
+408        		data &input._for_JointFrailty;
+409        			set &input;
+410        		run;
+411        		%end;
+412
+413        /* -------------------------------------------- Optimization of starting values ------------------------------------------------- */
+414
+415        	%if &optimstartval = true %then
+416        		%do;
+417
+418        		data startval_temp1;
+419        		 	set &startval;
+420        			where parameter ^= "theta" and parameter ^= "gamma";
+421        		run;
+422
+423        		data startval_temp2;
+424        		 	set &startval;
+425        			where parameter = "theta" or parameter = "gamma";
+426        		run;
+427
+428        		proc nlmixed data=&input._for_JointFrailty;
+429
+430        			/* Starting values */
+431        			parms / data=startval_temp1;
+432
+433        			/* Separate analyses for each sample */
+434        			%if &sampleidvar ^= none %then
+435        				%do;
+436        				by &sampleidvar;
+437        				%end;
+438
+439        			/* Parameter bounds */
+440        			%if &hazards = piecewise %then
+441        				%do;
+442        				bounds r01 r02 r03 r04 r05 r06 r07 r08 r09 r10 h01 h02 h03 h04 h05 h06
+443        				h07 h08 h09 h10 >= 0;
+444        				%end;
+445        			%if &hazards = constant %then
+446        				%do;
+447        				bounds r01 h01 >= 0;
+448        				%end;
+449        			%if &hazards = weibull %then
+450        				%do;
+451        				bounds scalerec shaperec scaleterm shapeterm >= 0;
+452        				%end;
+453
+454        			/* baseline hazards */
+455        			%if &hazards = piecewise %then
+456        				%do;
+457        				base_haz_r = r01*event_r1 + r02*event_r2 + r03*event_r3 + r04*event_r4 +
+458        				r05*event_r5 + r06*event_r6 + r07*event_r7 + r08*event_r8
+459        				+ r09*event_r9 + r10*event_r10;
+460        				cum_base_haz_r = r01*dur_r1 + r02*dur_r2 + r03*dur_r3 + r04*dur_r4 +
+461        				r05*dur_r5 + r06*dur_r6 + r07*dur_r7 + r08*dur_r8 + r09*dur_r9 +
+462        				r10*dur_r10;
+463        				base_haz_d = h01*event_d1 + h02*event_d2 + h03*event_d3 + h04*event_d4 +
+464        				h05*event_d5 + h06*event_d6 + h07*event_d7 + h08*event_d8 +
+465        				h09*event_d9 + h10*event_d10;
+466        				cum_base_haz_d = h01*dur_d1 + h02*dur_d2 + h03*dur_d3 +
+467        				h04*dur_d4 + h05*dur_d5 + h06*dur_d6 + h07*dur_d7 +
+468        				h08*dur_d8 + h09*dur_d9 + h10*dur_d10;
+469        				%end;
+470        			%if &hazards = constant %then
+471        				%do;
+472        				base_haz_r = r01;
+473        				cum_base_haz_r = r01 * &timevar;
+474        				base_haz_d = h01;
+475        				cum_base_haz_d = h01 * &timevar;
+476        				%end;
+477        			%if &hazards = weibull %then
+478        				%do;
+479        				base_haz_r = scalerec*shaperec*&timevar**(shaperec-1);
+480        				cum_base_haz_r = scalerec*&timevar**shaperec;
+481        				base_haz_d = scaleterm*shapeterm*&timevar**(shapeterm-1);
+482        				cum_base_haz_d = scaleterm*&timevar**shapeterm;
+483        				%end;
+484
+485        			/* Linear predictors (recurrent, terminal) WITHOUT random effect */
+486        			linpred1= &linpredrec;
+487        			linpred2= &linpredterm;
+488
+489        			loglik1=-exp(linpred1) * cum_base_haz_r;
+490        			loglik2=-exp(linpred2) * cum_base_haz_d;
+491
+492        			/* Log-likelihood-contribution of each dataset-row */
+493        			if &eventindicatorvar = 1 then loglik=log(base_haz_r) + linpred1;
+494        			if &eventindicatorvar = 2 then loglik=loglik1 + log(base_haz_d) + linpred2 + loglik2;
+495        			if &eventindicatorvar = 0 then loglik=loglik1 + loglik2;
+496
+497        			/* Model statement */
+498        			model &timevar ~ general(loglik);
+499
+500        			/* Select output-tables */
+501        			ods output ParameterEstimates=optim_startval1;
+502
+503        		run; /* End of the nlmixed-procedure */
+504
+505        		%if &sampleidvar ^= none %then
+506        			%do;
+507        			data optim_startval1;
+508        				length parameter $20;
+509        				set optim_startval1;
+510        				keep &sampleidvar parameter estimate;
+511        				call symputx('sample_number',&sampleidvar);
+512        			run;
+513
+514        			data _null_;
+515        				call symputx('list',repeat('startval_temp2 ',&sample_number - 1));
+516        			run;
+517        			data optim_startval2;
+518        				set &list;
+519        				&sampleidvar + 1;
+520        			run;
+521        			data optim_startval2;
+522        				length parameter $20;
+523        				set optim_startval2;
+524        				&sampleidvar = ceil(&sampleidvar/2);
+525        			run;
+526
+527        			data optim_startval;
+528        				length parameter $20;
+529        				set optim_startval1 optim_startval2;
+530        				by &sampleidvar;
+531        			run;
+532        			%end;
+533        		%else
+534        			%do;
+535        			data optim_startval1;
+536        				length parameter $20;
+537        				set optim_startval1;
+538        				keep parameter estimate;
+539        			run;
+540
+541        			data optim_startval2;
+542        				length parameter $20;
+543        				set startval_temp2;
+544        			run;
+545
+546        			data optim_startval;
+547        				length parameter $20;
+548        				set optim_startval1 optim_startval2;
+549        			run;
+550
+551        			%end;
+552
+553
+554        		run;
+555
+556        		%end;
+557
+558
+559
+560        /* ----------------------------------------- Joint Frailty model fit with NLMIXED-Procedure -------------------------------------------- */
+561
+562        	%let timer_start = %sysfunc(datetime()); /* Start timer */
+563
+564        	/* Which type of numerical quadrature, how many quadrature-points */
+565        	%if &quad=ad %then
+566        		%do;
+567        		%if &quadpoints^=auto %then
+568        			%do;
+569        			proc nlmixed data=&input._for_JointFrailty qpoints=&quadpoints itdetails;
+570        			%end;
+571        		%else
+572        			%do;
+573        			proc nlmixed data=&input._for_JointFrailty itdetails;
+574        			%end;
+575        		%end;
+576        	 %if &quad=noad %then
+577        		%do;
+578        		%if &quadpoints^=auto %then
+579        			%do;
+580        			proc nlmixed data=&input._for_JointFrailty qpoints=&quadpoints itdetails noad;
+581        			%end;
+582        		%else
+583        			%do;
+584        			proc nlmixed data=&input._for_JointFrailty itdetails noad;
+585        			%end;
+586        		%end;
+587
+588        		/* Starting values */
+589        	 %if &optimstartval = true %then
+590        	 	%do;
+591        		parms / bydata data=optim_startval;
+592        		%end;
+593        	%else
+594        		%do;
+595        		parms / data=&startval;
+596        		%end;
+597
+598        		/* Separate analyses for each sample */
+599        		%if &sampleidvar ^= none %then
+600        			%do;
+601        			by &sampleidvar;
+602        			%end;
+603
+604        		/* Parameter bounds */
+605        		%if &hazards = piecewise %then
+606        			%do;
+607        			bounds r01 r02 r03 r04 r05 r06 r07 r08 r09 r10 h01 h02 h03 h04 h05 h06
+608        			h07 h08 h09 h10 theta >= 0;
+609        			%end;
+610        		%if &hazards = constant %then
+611        			%do;
+612        			bounds r01 h01 theta >= 0;
+613        			%end;
+614        		%if &hazards = weibull %then
+615        			%do;
+616        			bounds scalerec shaperec scaleterm shapeterm theta >= 0;
+617        			%end;
+618
+619
+620        		/* baseline hazards */
+621        		%if &hazards = piecewise %then
+622        			%do;
+623        			base_haz_r = r01*event_r1 + r02*event_r2 + r03*event_r3 + r04*event_r4 +
+624        			r05*event_r5 + r06*event_r6 + r07*event_r7 + r08*event_r8
+625        			+ r09*event_r9 + r10*event_r10;
+626        			cum_base_haz_r = r01*dur_r1 + r02*dur_r2 + r03*dur_r3 + r04*dur_r4 +
+627        			r05*dur_r5 + r06*dur_r6 + r07*dur_r7 + r08*dur_r8 + r09*dur_r9 +
+628        			r10*dur_r10;
+629        			base_haz_d = h01*event_d1 + h02*event_d2 + h03*event_d3 + h04*event_d4 +
+630        			h05*event_d5 + h06*event_d6 + h07*event_d7 + h08*event_d8 +
+631        			h09*event_d9 + h10*event_d10;
+632        			cum_base_haz_d = h01*dur_d1 + h02*dur_d2 + h03*dur_d3 +
+633        			h04*dur_d4 + h05*dur_d5 + h06*dur_d6 + h07*dur_d7 +
+634        			h08*dur_d8 + h09*dur_d9 + h10*dur_d10;
+635        			%end;
+636        		%if &hazards = constant %then
+637        			%do;
+638        			base_haz_r = r01;
+639        			cum_base_haz_r = r01 * &timevar;
+640        			base_haz_d = h01;
+641        			cum_base_haz_d = h01 * &timevar;
+642        			%end;
+643        		%if &hazards = weibull %then
+644        			%do;
+645        			base_haz_r = scalerec*shaperec*&timevar**(shaperec-1);
+646        			cum_base_haz_r = scalerec*&timevar**shaperec;
+647        			base_haz_d = scaleterm*shapeterm*&timevar**(shapeterm-1);
+648        			cum_base_haz_d = scaleterm*&timevar**shapeterm;
+649        			%end;
+650
+651
+652        		/* If Gamma-Frailty*/
+653        		%if &frailtydist = gamma %then
+654        			%do;
+655
+656        			/* If Likelihood-reformulation-method */
+657        			%if &methodgamma = lr %then
+658        				%do;
+659        				/* log-likelihood-appending summands */
+660        				/* 1. logofloggamma:
+661        					  log(f(nu)) where f(nu) is the density of log(X) and X is Gamma-distributed with
+662        					  E(X)=1 and Var(X)=theta
+663        					  Attention: Do not use 0 as starting value for theta (dividion through 0!) */
+664        				logofloggamma = (1/theta)*nu - (1/theta)*exp(nu) - lgamma(1/theta) - (1/theta)*log(theta);
+665        				/* 2. logofstandardnormal:
+666        				      log(f(nu)) where f(nu) is the standard normal density */
+667        				logofstandardnormal = -(nu**2)/2;
+668
+669        				/* Linear predictors (recurrent, terminal) */
+670        				linpred1= &linpredrec + nu;
+671        			  	linpred2= &linpredterm + gamma * nu;
+672
+673        				loglik1=-exp(linpred1) * cum_base_haz_r;
+674        				loglik2=-exp(linpred2) * cum_base_haz_d;
+675
+676        				/* Log-likelihood-contribution of each dataset-row */
+677        				if &eventindicatorvar = 1 then loglik=log(base_haz_r) + linpred1;
+678        				if &eventindicatorvar = 2 then loglik=loglik1 + log(base_haz_d) + linpred2 + loglik2 + logofloggamma - logofstandardnormal;
+679        				if &eventindicatorvar = 0 then loglik=loglik1 + loglik2 + logofloggamma - logofstandardnormal;
+680
+681        				/* Model statement */
+682        				model &timevar ~ general(loglik);
+683
+684        				/* Random statement */
+685        				random nu ~ normal(0,1) subject=&subjectidvar;
+686        				%end;
+687
+688
+689        			/* If methodgamma = pit */
+690        			%if &methodgamma = pit %then
+691        				%do;
+692        				p = cdf('NORMAL',nu,0,1);
+693        				if p>0.999999 then p=0.999999;
+694        				g = quantile('GAMMA',p,1/theta,theta);
+695        				/* g is Gamma-distributed with mean 1 and variance theta */
+696
+697        				/* Linear predictors (recurrent, terminal) */
+698        				linpred1= &linpredrec + log(g);
+699        			  	linpred2= &linpredterm + gamma * log(g);
+700
+701        				loglik1=-exp(linpred1) * cum_base_haz_r;
+702        				loglik2=-exp(linpred2) * cum_base_haz_d;
+703
+704        				/* Log-likelihood-contribution of each dataset-row */
+705        				if &eventindicatorvar = 1 then loglik=log(base_haz_r) + linpred1;
+706        				if &eventindicatorvar = 2 then loglik=loglik1 + log(base_haz_d)+linpred2 + loglik2;
+707        				if &eventindicatorvar = 0 then loglik=loglik1 + loglik2;
+708
+709        				/* Model statement */
+710        				model &timevar ~ general(loglik);
+711
+712        				/* Random statement */
+713        				random nu ~ normal(0,1) subject=&subjectidvar;
+714        				%end;
+715
+716        			%end;
+717
+718
+719        		/* If Lognormal-Frailty */
+720        		%if &frailtydist = lognormal %then
+721        			%do;
+722        			/* Linear predictors (recurrent, terminal) */
+723        			linpred1= &linpredrec + nu;
+724        		  	linpred2= &linpredterm + gamma * nu;
+725
+726        			loglik1=-exp(linpred1) * cum_base_haz_r;
+727        			loglik2=-exp(linpred2) * cum_base_haz_d;
+728
+729        			/* Log-likelihood-contribution of each dataset-row */
+730        			if &eventindicatorvar = 1 then loglik=log(base_haz_r) + linpred1;
+731        			if &eventindicatorvar = 2 then loglik=loglik1 + log(base_haz_d) + linpred2 + loglik2;
+732        			if &eventindicatorvar = 0 then loglik=loglik1 + loglik2;
+733
+734        			/* Model statement */
+735        			model &timevar ~ general(loglik);
+736
+737        			/* Random statement */
+738        			random nu ~ normal(log(1/sqrt(1+theta)),log(1+theta)) subject=&subjectidvar;
+739        			%end;
+740
+741
+742        		/* Select output-tables */
+743        		ods output ParameterEstimates=&output._est;
+744        		ods output ConvergenceStatus=&output._conv;
+745
+746        	run; /* End of the nlmixed-procedure */
+747
+748
+749        /*-----------------------------------------------  Export output-datasets  -----------------------------------------------------*/
+750
+751        	/* Delete the _for_JointFrailty-dataset */
+752        	proc datasets;
+753           		delete &input._for_JointFrailty;
+754        	quit;
+755
+756        	/* Delete the datasets in case of optimstartval = true */
+757        	%if &optimstartval = true %then
+758        		%do;
+759        		proc datasets;
+760           			delete optim_startval optim_startval1 optim_startval2 startval_temp1 startval_temp2;
+761        		quit;
+762        		%end;
+763
+764        	/* Stop timer */
+765        	data &output._time;
+766          		duration_in_min = (datetime() - &timer_start)/60;
+767        	run;
+768
+769        	/* Export output-datasets in csv-format if desired */
+770        	%if &path ^= none %then
+771        		%do;
+772        		/* Export the nlmixed-processing-time */
+773        		proc export data=&output._time
+774        	   		outfile="&path.\&output._time.csv"
+775        	   		dbms=dlm
+776        	   		replace;
+777        			delimiter=';';
+778        		run;
+779        		/* Export the the whole simulation results */
+780        		proc export data=&output._est
+781        	   		outfile="&path.\&output._est.csv"
+782        	   		dbms=dlm
+783        	   		replace;
+784        			delimiter=';';
+785        		run;
+786        		proc export data=&output._conv
+787        	   		outfile="&path.\&output._conv.csv"
+788        	   		dbms=dlm
+789        	   		replace;
+790        			delimiter=';';
+791        		run;
+792        		%end;
+793
+794
+795        %mend JointFrailty;
+796
+797
+798        %SimulateJointFrailty(simdata,1,60,2020,gamma,0.5,1,0.1,1.2,0.05,1.1,10,0.3,0.5,0.3,none);
+
+NOTE: The data set WORK.SIMDATA has 102 observations and 7 variables.
+NOTE: DATA statement used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+
+NOTE: There were 100 observations read from the data set WORK.SIMDATA.
+NOTE: The data set WORK.SIMDATA_SORT has 100 observations and 7 variables.
+NOTE: DATA statement used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+NOTE: There were 100 observations read from the data set WORK.SIMDATA_SORT.
+NOTE: The data set WORK.SIMDATA_SORT has 100 observations and 7 variables.
+NOTE: PROCEDURE SORT used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+NOTE: There were 100 observations read from the data set WORK.SIMDATA_SORT.
+NOTE: The data set WORK.SIMDATA_SUMMARY1 has 6 observations and 5 variables.
+NOTE: PROCEDURE FREQ used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+NOTE: There were 6 observations read from the data set WORK.SIMDATA_SUMMARY1.
+NOTE: The data set WORK.SIMDATA_SUMMARY1 has 12 observations and 6 variables.
+NOTE: PROCEDURE MEANS used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+
+NOTE: There were 12 observations read from the data set WORK.SIMDATA_SUMMARY1.
+NOTE: The data set WORK.SIMDATA_SUMMARY1 has 6 observations and 6 variables.
+NOTE: DATA statement used (Total process time):
+      real time           0.01 seconds
+      cpu time            0.01 seconds
+      
+
+NOTE: There were 100 observations read from the data set WORK.SIMDATA_SORT.
+NOTE: The data set WORK.SIMDATA_SUMMARY2 has 59 observations and 5 variables.
+NOTE: PROCEDURE FREQ used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+NOTE: Numeric values have been converted to character values at the places given by: (Line):(Column).
+
+NOTE: There were 59 observations read from the data set WORK.SIMDATA_SUMMARY2.
+NOTE: The data set WORK.SIMDATA_SUMMARY2 has 59 observations and 5 variables.
+NOTE: DATA statement used (Total process time):
+      real time           0.01 seconds
+      cpu time            0.01 seconds
+      
+
+NOTE: There were 59 observations read from the data set WORK.SIMDATA_SUMMARY2.
+NOTE: The data set WORK.SIMDATA_SUMMARY2 has 8 observations and 5 variables.
+NOTE: PROCEDURE FREQ used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+NOTE: There were 8 observations read from the data set WORK.SIMDATA_SUMMARY2.
+NOTE: The data set WORK.SIMDATA_SUMMARY2 has 16 observations and 6 variables.
+NOTE: PROCEDURE MEANS used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+
+NOTE: There were 16 observations read from the data set WORK.SIMDATA_SUMMARY2.
+NOTE: The data set WORK.SIMDATA_SUMMARY2 has 8 observations and 6 variables.
+NOTE: DATA statement used (Total process time):
+      real time           0.01 seconds
+      cpu time            0.01 seconds
+      
+
+NOTE: 
+                       Directory
+
+       Libref             WORK
+       Engine             PARQUET
+       Physical Name      /tmp/work/r_1c4aa16e883641249ea118dfb22cd06e/work/9593c9ad-3617-49e8-a5cc-796002efecc4
+       Filename           /tmp/work/r_1c4aa16e883641249ea118dfb22cd06e/work/9593c9ad-3617-49e8-a5cc-796002efecc4
+
+       #    Name                             Member Type  File Size  Last Modified
+       --------------------------------------------------------------------------------
+       1    SIMDATA                          DATA               7KB  12/28/2026 05:01:07
+       2    SIMDATA_SORT                     DATA               7KB  12/28/2026 05:01:07
+       3    SIMDATA_SUMMARY1                 DATA               5KB  12/28/2026 05:01:07
+       4    SIMDATA_SUMMARY2                 DATA               5KB  12/28/2026 05:01:07
+
+NOTE: Deleting WORK.SIMDATA_SORT (memtype=DATA).
+NOTE: PROCEDURE DATASETS used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+799
+800        data startval;
+801          length parameter $20;
+802          input parameter $ estimate;
+803          datalines;
+812        ;
+813        run;
+
+NOTE: The data set WORK.STARTVAL has 8 observations and 2 variables.
+NOTE: DATA statement used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+814
+815        %JointFrailty(simdata,res,none,subjectid,timestop,eventindicator,beta1*x,beta2*x,lognormal,none,weibull,startval,false,ad,5,none);
+
+NOTE: There were 100 observations read from the data set WORK.SIMDATA.
+NOTE: The data set WORK.SIMDATA_FOR_JOINTFRAILTY has 100 observations and 7 variables.
+NOTE: DATA statement used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+NOTE: Convergence criterion (GCONV=1E-8) satisfied.
+NOTE: At least one element of the (projected) gradient is greater than 1e-3.
+NOTE: The data set WORK.RES_EST has 8 observations and 10 variables.
+NOTE: The data set WORK.RES_CONV has 1 observations and 2 variables.
+NOTE: PROC NLMIXED took Newton steps on to the maximum after the default convergence criteria were met. SAS 9.4 stops
+      where they are first met. Results can differ from SAS 9.4 in the trailing digits. Specify JNUMERIC=SAS94 to
+      reproduce SAS 9.4 results.
+NOTE: PROCEDURE NLMIXED used (Total process time):
+      real time           0.48 seconds
+      cpu time            0.92 seconds
+      
+
+NOTE: 
+                       Directory
+
+       Libref             WORK
+       Engine             PARQUET
+       Physical Name      /tmp/work/r_1c4aa16e883641249ea118dfb22cd06e/work/9593c9ad-3617-49e8-a5cc-796002efecc4
+       Filename           /tmp/work/r_1c4aa16e883641249ea118dfb22cd06e/work/9593c9ad-3617-49e8-a5cc-796002efecc4
+
+       #    Name                             Member Type  File Size  Last Modified
+       --------------------------------------------------------------------------------
+       1    RES_CONV                         DATA               2KB  12/28/2026 05:01:08
+       2    RES_EST                          DATA               6KB  12/28/2026 05:01:08
+       3    SIMDATA                          DATA               7KB  12/28/2026 05:01:07
+       4    SIMDATA_FOR_JOINTFRAILTY         DATA               7KB  12/28/2026 05:01:07
+       5    SIMDATA_SUMMARY1                 DATA               5KB  12/28/2026 05:01:07
+       6    SIMDATA_SUMMARY2                 DATA               5KB  12/28/2026 05:01:07
+       7    STARTVAL                         DATA               2KB  12/28/2026 05:01:07
+
+NOTE: Deleting WORK.SIMDATA_FOR_JOINTFRAILTY (memtype=DATA).
+NOTE: PROCEDURE DATASETS used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+
+NOTE: The data set WORK.RES_TIME has 1 observations and 1 variables.
+NOTE: DATA statement used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+816
+817        proc print data=res_conv; run;
+
+NOTE: There were 1 observations read from the data set WORK.RES_CONV.
+NOTE: PROCEDURE PRINT used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
+818        proc print data=res_est; run;
+
+NOTE: There were 8 observations read from the data set WORK.RES_EST.
+NOTE: PROCEDURE PRINT used (Total process time):
+      real time           0.00 seconds
+      cpu time            0.00 seconds
+      
+
